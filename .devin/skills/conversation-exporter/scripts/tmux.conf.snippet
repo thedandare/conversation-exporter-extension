@@ -1,0 +1,18 @@
+# Conversation Exporter tmux bindings — append to ~/.tmux.conf
+# Requires: curl, jq (optional but recommended), the extension host running.
+# If a token is configured, export CONVERSATION_EXPORTER_TOKEN in your shell
+# or add -H "X-Token: $CONVERSATION_EXPORTER_TOKEN" to each curl below.
+
+# Refresh the export file in the background (prefix + e)
+bind-key e run-shell -b 'curl -sS -X POST ${CONVERSATION_EXPORTER_URL:-http://127.0.0.1:8765}/atualizar-exportacao >/dev/null'
+
+# Same refresh without a prefix (F9)
+bind-key -n F9 run-shell -b 'curl -sS -X POST ${CONVERSATION_EXPORTER_URL:-http://127.0.0.1:8765}/atualizar-exportacao >/dev/null'
+
+# Message popup (prefix + m) — point at chat-input.sh in this skill's scripts/
+# dir (repo: .devin/skills/conversation-exporter/scripts/chat-input.sh).
+# Replace the path below with the absolute path on your machine.
+bind-key m display-popup -E -w 80% -h 3 '/absolute/path/to/conversation-exporter/scripts/chat-input.sh'
+
+# Monitor an export live in a pane:
+#   tail -n +1 -F ~/chat_Muse
