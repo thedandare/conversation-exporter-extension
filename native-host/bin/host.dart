@@ -12,6 +12,10 @@
 ///        -H 'Content-Type: application/json' \
 ///        -d '{"texto": "olá, vim do Dart!"}'
 ///
+///   # Imagem (texto opcional), em base64:
+///   # {"imagemBase64":"...","imagemNome":"questao.png",
+///   #  "imagemTipo":"image/png","urlContains":"chatgpt.com/c/..."}
+///
 ///   # Atualiza /home/<usuario>/chat_<nomeDoChat>
 ///   curl -X POST http://127.0.0.1:8765/atualizar-exportacao
 ///
@@ -35,6 +39,13 @@ import 'dart:typed_data';
 
 const _defaultPort = 8765;
 const _commandTimeout = Duration(seconds: 20);
+
+/// Anexar imagem pode esperar upload/preview na página.
+const _imageCommandTimeout = Duration(seconds: 60);
+
+/// Teto prático do base64: a mensagem host -> extensão do Native
+/// Messaging tem limite de 1 MB, então a imagem precisa caber nela.
+const _maxImageBase64Length = 700000;
 
 /// Exportar pode rolar a conversa inteira, então ganha um prazo maior.
 const _exportTimeout = Duration(seconds: 120);
@@ -162,7 +173,14 @@ Future<Map<String, dynamic>> sendCommand(Map<String, dynamic> command) async {
   final isExport =
       command['tipo'] == 'atualizar-exportacao' ||
       command['tipo'] == 'exportar-conversa';
-  final timeout = isExport ? _exportTimeout : _commandTimeout;
+  final hasImage =
+      (command['imagemBase64'] ?? command['imagem'])?.toString().isNotEmpty ??
+          false;
+  final timeout = isExport
+      ? _exportTimeout
+      : hasImage
+          ? _imageCommandTimeout
+          : _commandTimeout;
   try {
     return await completer.future.timeout(timeout);
   } on TimeoutException {
@@ -340,13 +358,17 @@ Future<void> handleHttp(HttpRequest request) async {
   Map<String, dynamic> command;
 
   if (path == '/enviar-no-chat') {
-    // Aceita JSON {"texto": "..."} ou texto puro no corpo.
+    // Aceita JSON {"texto": "..."} (texto opcional se houver
+    // "imagemBase64") ou texto puro no corpo.
     String? texto;
+    String? imagemBase64;
     Map<String, dynamic> extra = {};
     try {
       final decoded = jsonDecode(bodyText);
       if (decoded is Map<String, dynamic>) {
         texto = decoded['texto']?.toString();
+        imagemBase64 =
+            (decoded['imagemBase64'] ?? decoded['imagem'])?.toString().trim();
         extra = decoded;
       } else if (decoded is String) {
         texto = decoded;
@@ -357,14 +379,43 @@ Future<void> handleHttp(HttpRequest request) async {
     } catch (_) {
       texto = bodyText.trim();
     }
-    if (texto == null || texto.trim().isEmpty) {
+    final hasText = texto != null && texto.trim().isNotEmpty;
+    final hasImage = imagemBase64 != null && imagemBase64.isNotEmpty;
+    if (!hasText && !hasImage) {
       await reply(HttpStatus.badRequest, {
         'ok': false,
-        'reason': 'Mande {"texto": "sua mensagem"} ou texto puro no corpo.',
+        'reason':
+            'Mande {"texto": "sua mensagem"}, {"imagemBase64": "..."} '
+            'ou texto puro no corpo.',
       });
       return;
     }
-    command = {...extra, 'tipo': 'enviar-no-chat', 'texto': texto};
+    if (hasImage) {
+      if (imagemBase64.length > _maxImageBase64Length) {
+        await reply(HttpStatus.requestEntityTooLarge, {
+          'ok': false,
+          'reason':
+              'Imagem grande demais pro canal Native Messaging (teto de '
+              '1 MB por mensagem). Reduza/comprima a imagem e tente de novo.',
+        });
+        return;
+      }
+      try {
+        base64Decode(imagemBase64);
+      } catch (_) {
+        await reply(HttpStatus.badRequest, {
+          'ok': false,
+          'reason': 'imagemBase64 não é base64 válido.',
+        });
+        return;
+      }
+    }
+    command = {
+      ...extra,
+      'tipo': 'enviar-no-chat',
+      'texto': texto ?? '',
+      if (hasImage) 'imagemBase64': imagemBase64,
+    }..remove('imagem');
   } else if (path == '/atualizar-exportacao' || path == '/exportar-conversa') {
     // Corpo opcional: {"formato": "md", "urlContains": "muse",
     // "rolar": true}. O destino é sempre o mesmo arquivo por chat:

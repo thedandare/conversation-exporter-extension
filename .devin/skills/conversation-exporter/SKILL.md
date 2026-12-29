@@ -5,7 +5,7 @@ description: Use the Conversation Exporter Chrome extension's local HTTP API (12
 
 # Conversation Exporter
 
-Drive the Conversation Exporter Chrome extension (v2.1.0) from scripts. A Dart
+Drive the Conversation Exporter Chrome extension (v2.2.0) from scripts. A Dart
 Native Messaging host (`native-host/bin/host.dart`) bridges HTTP requests to the
 extension's service worker, which runs the command in the chat tab.
 
@@ -44,7 +44,7 @@ token is configured (see Security).
 | `POST /exportar-conversa` | Alias for `/atualizar-exportacao` |
 | `POST /comando` | Generic dispatch: `{"tipo": "..."}` plus `ping` and `status` |
 
-Timeouts: 20 s for normal commands, 120 s for exports (auto-scroll can be slow).
+Timeouts: 20 s for normal commands, 60 s for image sends, 120 s for exports (auto-scroll can be slow).
 Errors return `ok:false` with a `reason` field.
 
 ### Send a chat message
@@ -59,13 +59,35 @@ curl -X POST http://127.0.0.1:8765/enviar-no-chat \
 curl -X POST http://127.0.0.1:8765/enviar-no-chat -d 'plain text message'
 ```
 
+An image can ride along (text optional) as base64. The extension pastes it
+into the composer, falling back to the file input and drag-and-drop, and only
+sends after an attachment preview appears:
+
+```bash
+python3 - <<'PY' | curl -X POST http://127.0.0.1:8765/enviar-no-chat \
+     -H 'Content-Type: application/json' --data-binary @-
+import base64, json, pathlib
+p = pathlib.Path('questao.png')
+print(json.dumps({
+    'imagemBase64': base64.b64encode(p.read_bytes()).decode(),
+    'imagemNome': p.name,
+    'imagemTipo': 'image/png',
+    'urlContains': 'chatgpt.com/c/<conversation-id>',
+}))
+PY
+```
+
+Native Messaging caps host-to-extension messages at 1 MB, so keep the base64
+payload under ~700k characters (roughly a 525 KB image); larger images get
+HTTP 413 and should be reduced/compressed first.
+
 Success response:
 
 ```json
 {"tipo":"resultado","id":"...","ok":true,"via":"botão de enviar","tabId":123,"titulo":"Muse","url":"https://..."}
 ```
 
-`via` says how the message was sent (send button, form submit, or Enter).
+`via` says how the message was sent (send button, form submit, or Enter); image sends also return `"anexo":true` and name the attach path in `via`.
 
 ### Update the export file
 
@@ -142,6 +164,7 @@ bash (Git Bash or WSL on Windows); the Dart file needs the Dart SDK.
 | Script | Purpose |
 | --- | --- |
 | `scripts/send-message.sh` | POST a chat message; JSON-escapes input via `jq` (falls back to plain text) |
+| `scripts/send-image.py` | POST one image (optional text) as base64; targets a tab with `--url-contains`/`--tab-id` |
 | `scripts/update-export.sh` | POST an export refresh; pass `formato`, `nome`, `urlContains`, `tabId`, `rolar` |
 | `scripts/export-status.sh` | `GET /health` + `POST /comando {"tipo":"status"}` diagnostics |
 | `scripts/chat-input.sh` | tmux popup prompt → `enviar-no-chat` (from the README workflow) |

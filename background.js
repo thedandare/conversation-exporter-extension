@@ -105,14 +105,22 @@ async function handleNativeCommand(message) {
 
     case "enviar-no-chat": {
       const texto = String(message.texto ?? "").trim();
-      if (!texto) {
+      const imagemBase64 = String(message.imagemBase64 ?? message.imagem ?? "").trim();
+      const attachment = imagemBase64
+        ? {
+            base64: imagemBase64,
+            nome: String(message.imagemNome ?? "imagem.png"),
+            tipo: String(message.imagemTipo ?? "image/png"),
+          }
+        : null;
+      if (!texto && !attachment) {
         replyToHost({
           tipo: "resultado", id: message.id ?? null, ok: false,
-          reason: "Comando sem texto: mande {\"tipo\":\"enviar-no-chat\",\"texto\":\"...\"}.",
+          reason: "Comando sem texto nem imagem: mande {\"tipo\":\"enviar-no-chat\",\"texto\":\"...\"} ou {\"imagemBase64\":\"...\"}.",
         });
         return;
       }
-      const outcome = await sendToChatTab(texto, message);
+      const outcome = await sendToChatTab(texto, attachment, message);
       replyToHost({ tipo: "resultado", id: message.id ?? null, ...outcome });
       return;
     }
@@ -166,7 +174,7 @@ async function candidateTabs(message) {
     .sort((a, b) => score(b) - score(a) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
 }
 
-async function sendToChatTab(texto, message) {
+async function sendToChatTab(texto, attachment, message) {
   const candidates = await candidateTabs(message);
   if (!candidates.length) {
     return {
@@ -183,17 +191,17 @@ async function sendToChatTab(texto, message) {
       const [result] = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
         func: sendMessageInPage,
-        args: [texto],
+        args: [texto, attachment],
       });
       const outcome = result?.result;
       if (outcome?.ok) {
-        return { ok: true, via: outcome.via, tabId: tab.id, titulo: tab.title, url: tab.url };
+        return { ok: true, via: outcome.via, anexo: Boolean(attachment), tabId: tab.id, titulo: tab.title, url: tab.url };
       }
       lastReason = outcome?.reason || "Não consegui enviar nesta aba.";
       // Text was typed into this tab: do not try another one, or the
       // message could end up duplicated / in the wrong conversation.
       if (outcome?.inserted) {
-        return { ok: false, inserted: true, reason: lastReason, tabId: tab.id, titulo: tab.title, url: tab.url };
+        return { ok: false, inserted: true, anexo: Boolean(attachment), reason: lastReason, tabId: tab.id, titulo: tab.title, url: tab.url };
       }
     } catch (err) {
       lastReason = err.message || String(err);

@@ -291,10 +291,12 @@ function formatConversation(data, format) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Also injected into the page: type a message into the chat box      */
-/* and send it. Must be fully self-contained, like the scraper.       */
+/* Also injected into the page: type a message into the chat box,     */
+/* optionally attach one image, and send it. Must be fully            */
+/* self-contained, like the scraper.                                  */
 /* ------------------------------------------------------------------ */
-async function sendMessageInPage(message) {
+async function sendMessageInPage(message, attachment = null) {
+  message = String(message ?? "");
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   function isVisible(el) {
@@ -336,13 +338,148 @@ async function sendMessageInPage(message) {
     return { ok: false, inserted: false, reason: "Não encontrei a caixa de mensagem do chat nesta página." };
   }
 
-  /* --- 2. Type the message into it -------------------------------- */
+  /* --- 2. Attach the image, when one came with the command -------- */
   composer.scrollIntoView?.({ block: "center" });
   composer.focus();
-  const existing = composerText(composer);
-  const fullText = existing ? `${existing}\n${message}` : message;
 
-  if ("value" in composer) {
+  function attachmentScope() {
+    return composer.closest("form") ||
+      composer.parentElement?.parentElement ||
+      document;
+  }
+
+  function attachmentPreviewCount() {
+    const scope = attachmentScope();
+    const previews = [...scope.querySelectorAll("img")].filter((img) =>
+      isVisible(img) && /^(blob:|data:image)/.test(img.currentSrc || img.src || "")
+    );
+    const removeButtons = [...scope.querySelectorAll('button, [role="button"]')]
+      .filter((btn) => {
+        const label = [
+          btn.getAttribute("aria-label"), btn.getAttribute("title"),
+          btn.getAttribute("data-testid"), btn.innerText,
+        ].join(" ").toLowerCase();
+        return /(remove|remover|delete|excluir)/.test(label) &&
+          /(file|arquivo|image|imagem|attachment|anexo)/.test(label);
+      });
+    const named = attachment?.nome
+      ? [...scope.querySelectorAll("*")].filter((el) =>
+          el.children.length === 0 &&
+          (el.textContent || "").trim() === attachment.nome
+        )
+      : [];
+    return Math.max(previews.length, removeButtons.length, named.length);
+  }
+
+  async function waitForAttachment(previousCount, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (attachmentPreviewCount() > previousCount) return true;
+      await sleep(200);
+    }
+    return attachmentPreviewCount() > previousCount;
+  }
+
+  let attachedCount = attachmentPreviewCount();
+  let attachmentVia = null;
+  if (attachment?.base64) {
+    let file;
+    try {
+      const binary = atob(String(attachment.base64).replace(/\s/g, ""));
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      file = new File(
+        [bytes],
+        attachment.nome || "imagem.png",
+        { type: attachment.tipo || "image/png" }
+      );
+    } catch (_) {
+      return { ok: false, inserted: false, reason: "A imagem recebida não é base64 válido." };
+    }
+
+    const before = attachmentPreviewCount();
+
+    // 1) Paste: o caminho natural do ChatGPT e de vários chats.
+    try {
+      const data = new DataTransfer();
+      data.items.add(file);
+      composer.dispatchEvent(new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: data,
+      }));
+    } catch (_) {}
+    if (await waitForAttachment(before, 10000)) {
+      attachmentVia = "colar imagem";
+    }
+
+    // 2) Input de arquivo escondido, preferindo o do mesmo formulário.
+    if (!attachmentVia) {
+      const form = composer.closest("form");
+      const inputs = [...document.querySelectorAll('input[type="file"]')]
+        .filter((input) =>
+          !input.disabled &&
+          (!input.accept || /image|\.png|\.jpe?g|\.webp|\*/i.test(input.accept))
+        )
+        .sort((a, b) =>
+          Number(Boolean(form?.contains(b))) - Number(Boolean(form?.contains(a)))
+        );
+      for (const input of inputs.slice(0, 3)) {
+        try {
+          const data = new DataTransfer();
+          data.items.add(file);
+          input.files = data.files;
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        } catch (_) {
+          continue;
+        }
+        if (await waitForAttachment(before, 6000)) {
+          attachmentVia = "input de arquivo";
+          break;
+        }
+      }
+    }
+
+    // 3) Drag-and-drop sintético no composer/formulário.
+    if (!attachmentVia) {
+      try {
+        const data = new DataTransfer();
+        data.items.add(file);
+        const target = composer.closest("form") || composer;
+        for (const type of ["dragenter", "dragover", "drop"]) {
+          target.dispatchEvent(new DragEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            dataTransfer: data,
+          }));
+        }
+      } catch (_) {}
+      if (await waitForAttachment(before, 6000)) {
+        attachmentVia = "arrastar imagem";
+      }
+    }
+
+    if (!attachmentVia) {
+      return {
+        ok: false,
+        inserted: false,
+        reason:
+          "Não consegui anexar a imagem nesta página (paste, input de " +
+          "arquivo e drop não geraram preview). Nada foi enviado.",
+      };
+    }
+    attachedCount = attachmentPreviewCount();
+    composer.focus();
+  }
+
+  /* --- 3. Type the message into it -------------------------------- */
+  const existing = composerText(composer);
+  const fullText = existing && message.trim()
+    ? `${existing}\n${message}`
+    : existing || message;
+
+  if (message.trim() && "value" in composer) {
     // Use the native setter so React/Vue controlled inputs notice the change.
     const proto = composer.tagName === "TEXTAREA"
       ? window.HTMLTextAreaElement.prototype
@@ -352,7 +489,7 @@ async function sendMessageInPage(message) {
     else composer.value = fullText;
     composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: message }));
     composer.dispatchEvent(new Event("change", { bubbles: true }));
-  } else {
+  } else if (message.trim()) {
     // contenteditable (Lexical, ProseMirror, etc.): insert at the caret.
     const selection = window.getSelection();
     const range = document.createRange();
@@ -370,11 +507,20 @@ async function sendMessageInPage(message) {
   }
   await sleep(300);
 
-  if (!composerText(composer).includes(message.trim())) {
-    return { ok: false, inserted: false, reason: "Encontrei a caixa do chat, mas não consegui digitar nela." };
+  // Rich-text composers normalize whitespace/line breaks, so compare
+  // normalized text instead of demanding the exact string back.
+  const normalizeText = (value) => String(value || "").replace(/\s+/g, " ").trim();
+  const typedOk = !message.trim() ||
+    normalizeText(composerText(composer)).includes(normalizeText(message));
+  if (!typedOk) {
+    return {
+      ok: false,
+      inserted: Boolean(attachmentVia),
+      reason: "Encontrei a caixa do chat, mas não consegui digitar nela.",
+    };
   }
 
-  /* --- 3. Find and click the send button --------------------------- */
+  /* --- 4. Find and click the send button --------------------------- */
   function sendButtonScore(btn) {
     const label = [
       btn.getAttribute("aria-label"), btn.getAttribute("title"),
@@ -405,27 +551,75 @@ async function sendMessageInPage(message) {
     return buttons[0]?.btn || null;
   }
 
-  const wasSent = () => !composerText(composer).includes(message.trim());
+  function generationStarted() {
+    return [...document.querySelectorAll('button, [role="button"]')].some((btn) => {
+      const label = [
+        btn.getAttribute("aria-label"), btn.getAttribute("title"),
+        btn.getAttribute("data-testid"), btn.innerText,
+      ].join(" ").toLowerCase();
+      return /\b(stop|parar|cancelar geração|stop generating)\b/.test(label);
+    });
+  }
 
-  // The button may enable only after the page processes the input event.
+  const wasSent = () => {
+    const textGone =
+      !message.trim() ||
+      !normalizeText(composerText(composer)).includes(normalizeText(message));
+    const attachmentGone =
+      !attachmentVia || attachmentPreviewCount() < attachedCount;
+    return textGone && (attachmentGone || generationStarted());
+  };
+
+  async function waitSent(timeoutMs = 6000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (wasSent()) return true;
+      await sleep(200);
+    }
+    return wasSent();
+  }
+
+  // The button may enable only after the page processes the input event
+  // (and, with an image, after the upload finishes).
   let sendButton = null;
-  for (let attempt = 0; attempt < 20 && !sendButton; attempt++) {
+  const sendAttempts = attachmentVia ? 150 : 20;
+  for (let attempt = 0; attempt < sendAttempts && !sendButton; attempt++) {
     sendButton = findSendButton();
-    if (!sendButton) await sleep(100);
+    if (!sendButton) await sleep(200);
   }
 
-  if (sendButton) {
-    sendButton.click();
-    await sleep(600);
-    if (wasSent()) return { ok: true, inserted: true, via: "botão de enviar" };
+  // A synthetic click can land before the page commits the typed text
+  // to its own state (seen with long messages: text in the composer,
+  // send button enabled, first click ignored). Re-find and re-click
+  // a few times before falling back to form submit / Enter.
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const button = attempt === 0 ? sendButton : findSendButton();
+    if (button) {
+      button.click();
+      if (await waitSent(800)) {
+        return {
+          ok: true,
+          inserted: true,
+          anexo: Boolean(attachmentVia),
+          via: attachmentVia ? `${attachmentVia} + botão de enviar` : "botão de enviar",
+        };
+      }
+    }
+    await sleep(200);
   }
 
-  /* --- 4. Fallbacks: form submit, then Enter ----------------------- */
+  /* --- 5. Fallbacks: form submit, then Enter ----------------------- */
   const form = composer.closest("form");
   if (form) {
     form.requestSubmit ? form.requestSubmit() : form.submit();
-    await sleep(600);
-    if (wasSent()) return { ok: true, inserted: true, via: "submit do formulário" };
+    if (await waitSent()) {
+      return {
+        ok: true,
+        inserted: true,
+        anexo: Boolean(attachmentVia),
+        via: attachmentVia ? `${attachmentVia} + submit do formulário` : "submit do formulário",
+      };
+    }
   }
 
   for (const type of ["keydown", "keypress", "keyup"]) {
@@ -434,13 +628,22 @@ async function sendMessageInPage(message) {
       bubbles: true, cancelable: true,
     }));
   }
-  await sleep(600);
-  if (wasSent()) return { ok: true, inserted: true, via: "Enter" };
+  if (await waitSent()) {
+    return {
+      ok: true,
+      inserted: true,
+      anexo: Boolean(attachmentVia),
+      via: attachmentVia ? `${attachmentVia} + Enter` : "Enter",
+    };
+  }
 
   return {
     ok: false,
     inserted: true,
-    reason: "Digitei a mensagem na caixa do chat, mas não consegui clicar em enviar. É só apertar Enter lá.",
+    anexo: Boolean(attachmentVia),
+    reason: attachmentVia
+      ? "Anexei a imagem na caixa do chat, mas não consegui clicar em enviar. É só apertar Enter lá."
+      : "Digitei a mensagem na caixa do chat, mas não consegui clicar em enviar. É só apertar Enter lá.",
   };
 }
 
